@@ -1,524 +1,407 @@
-import ast
-import csv
-import os
-import html
-from io import StringIO
+# ==========================================================================
+# Dashboard Analisis Sentimen Tweet Protes "Indonesia Gelap" 2025
+# Raihan Aryansyah (432022611055) · Teknik Informatika · Universitas Darussalam Gontor
+#
+# Semua data dibaca dari folder data/ dan berasal dari notebook penelitian:
+#   - data_preprocessing.csv   : 1.634 tweet bersih + label validasi pakar (Bagian II Langkah 11)
+#   - hasil_prediksi_knn.csv   : 327 tweet data uji + label asli + tebakan KNN (Bagian III Langkah 12)
+#   - tabel_evaluasi_bab4.xlsx : tabel evaluasi model KNN (Bagian III Langkah 12)
+# ==========================================================================
+import re
 from collections import Counter
+from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
+from wordcloud import WordCloud
 
-import matplotlib.pyplot as plt
+st.set_page_config(page_title="Analisis Sentimen Indonesia Gelap 2025", page_icon="📊", layout="wide")
 
+FOLDER = Path(__file__).parent
+FILE_DATA = FOLDER / "data" / "data_preprocessing.csv"
+FILE_PREDIKSI = FOLDER / "data" / "hasil_prediksi_knn.csv"
+FILE_EVALUASI = FOLDER / "data" / "tabel_evaluasi_bab4.xlsx"
+FILE_BANNER = FOLDER / "gambar" / "banner_indonesia_gelap.png"
+
+TWEET_AWAL = 1654                                   # tweet hasil scraping (Bagian I), sebelum dibersihkan
+URUTAN = ["positif", "negatif", "netral"]
+WARNA = {"positif": "#257de0", "negatif": "#ec4647", "netral": "#8c8c8c"}   # sama dengan warna grafik di notebook
+KATA_PENCARIAN = {"indonesia", "gelap", "indonesiagelap"}                   # kata kunci pencarian, ada di hampir semua tweet
+WARNA_WORDCLOUD = {"positif": ("#6fa8e8", "#1b5fae"),                      # (warna kata kecil, warna kata besar)
+                   "negatif": ("#ee8080", "#b8292a"),
+                   "netral": ("#9e9e9e", "#4d4d4d")}
+
+
+# ==========================================================================
+# Fungsi bantu
+# ==========================================================================
+def angka(n):
+    """1634 -> '1.634' (format angka Indonesia)."""
+    return f"{int(n):,}".replace(",", ".")
+
+
+def persen(nilai, digit=2):
+    """0.7951 -> '79,51%'."""
+    return f"{nilai * 100:.{digit}f}%".replace(".", ",")
+
+
+def koma(nilai, digit=2):
+    """0.9225 -> '0,92'."""
+    return f"{nilai:.{digit}f}".replace(".", ",")
+
+
+def rapikan_tweet(teks):
+    """Samarkan @akun dan tautan supaya tampilan rapi dan privasi pengguna terjaga."""
+    teks = re.sub(r"@\w+", "@pengguna", str(teks))
+    return re.sub(r"http\S+|www\.\S+", "[tautan]", teks)
+
+
+def campur_warna(muda, tua, t):
+    """Campur dua warna hex: t = 0 hasilnya warna muda, t = 1 hasilnya warna tua."""
+    a = [int(muda[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(tua[i:i + 2], 16) for i in (1, 3, 5)]
+    merah, hijau, biru = (round(x + (y - x) * t) for x, y in zip(a, b))
+    return f"rgb({merah}, {hijau}, {biru})"
+
+
+def tabel(isi):
+    """Tampilkan tabel; kolom Tweet dibuat lebar supaya isinya lebih kebaca."""
+    st.dataframe(isi, hide_index=True, column_config={"Tweet": st.column_config.TextColumn("Tweet", width="large")})
+
+
+def tampilkan(gambar):
+    """Tampilkan grafik matplotlib, lalu tutup supaya memori gak numpuk."""
+    st.pyplot(gambar)
+    plt.close(gambar)
+
+
+@st.cache_data
+def baca_data():
+    data = pd.read_csv(FILE_DATA, dtype=str, keep_default_na=False)
+    prediksi = pd.read_csv(FILE_PREDIKSI, dtype=str, keep_default_na=False)
+    evaluasi = pd.read_excel(FILE_EVALUASI, sheet_name=None)
+    return data, prediksi, evaluasi
+
+
+@st.cache_data
+def hitung_kata(data):
+    """Hitung kemunculan kata (hasil stemming) di tiap label, tanpa kata kunci pencarian."""
+    hasil = {}
+    for label in URUTAN:
+        hitung = Counter()
+        for teks in data.loc[data["label"] == label, "stemming"]:
+            hitung.update(kata for kata in teks.split() if kata not in KATA_PENCARIAN)
+        hasil[label] = hitung
+    return hasil
+
+
+@st.cache_data
+def gambar_wordcloud(frekuensi, label):
+    """Wordcloud satu label: makin sering kata muncul, makin besar dan makin pekat warnanya."""
+    wc = WordCloud(width=900, height=480, background_color="white", max_words=120, random_state=42)
+    wc.generate_from_frequencies(frekuensi)
+    terbesar = max(ukuran for _, ukuran, _, _, _ in wc.layout_)
+    muda, tua = WARNA_WORDCLOUD[label]
+
+    def warna_kata(word, font_size, **kwargs):
+        return campur_warna(muda, tua, font_size / terbesar)
+
+    return wc.recolor(color_func=warna_kata).to_array()
+
+
+def gambar_pie(jumlah):
+    total = jumlah.sum()
+    fig, ax = plt.subplots(figsize=(6, 4.8))
+    ax.pie(jumlah.values, colors=[WARNA[l] for l in jumlah.index], startangle=90, counterclock=False,
+           labels=[f"{l}\n{angka(n)} tweet ({persen(n / total, 1)})" for l, n in jumlah.items()],
+           wedgeprops={"edgecolor": "white", "linewidth": 2}, textprops={"color": "#191919", "fontsize": 10})
+    ax.set_title(f"Distribusi sentimen ({angka(total)} tweet)", fontsize=12)
+    ax.axis("equal")
+    fig.tight_layout()
+    return fig
+
+
+def gambar_evaluasi(laporan):
+    ukuran = {"precision": "Precision", "recall": "Recall", "f1-score": "F1-score"}
+    warna = ["#f47230", "#00b894", "#6a4ce2"]
+    nilai = laporan.loc[URUTAN, list(ukuran)]
+    posisi = np.arange(len(URUTAN))
+    fig, ax = plt.subplots(figsize=(6, 4.8))
+    for i, (kolom, nama) in enumerate(ukuran.items()):
+        batang = ax.bar(posisi + (i - 1) * 0.26, nilai[kolom].values, width=0.24, label=nama, color=warna[i])
+        ax.bar_label(batang, labels=[koma(v) for v in nilai[kolom].values], padding=2, fontsize=9)
+    ax.set_xticks(posisi, URUTAN)
+    ax.set_ylim(0, 1.12)
+    ax.set_ylabel("Nilai")
+    ax.set_title("Precision, recall, dan F1-score per label", fontsize=12)
+    ax.legend(ncols=3, loc="upper center", bbox_to_anchor=(0.5, -0.1), frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+def gambar_nilai_k(tabel_k, k_terpilih):
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    warna = ["#257de0" if k == k_terpilih else "#9dc8f7" for k in tabel_k["K"]]
+    batang = ax.bar(tabel_k["K"].astype(str), tabel_k["akurasi_rata_rata"], color=warna, width=0.6)
+    ax.bar_label(batang, labels=[koma(v, 4) for v in tabel_k["akurasi_rata_rata"]], padding=3)
+    ax.set_ylim(0, 1)
+    ax.set_xlabel("Nilai K")
+    ax.set_ylabel("Akurasi rata-rata")
+    ax.set_title(f"Pemilihan nilai K (terpilih K = {k_terpilih})", fontsize=12)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+def gambar_confusion(cm, k_terpilih):
+    nilai = cm.loc[URUTAN, URUTAN].to_numpy()
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    ax.imshow(nilai, cmap="Blues", aspect="auto")
+    for i in range(len(URUTAN)):
+        for j in range(len(URUTAN)):
+            ax.text(j, i, nilai[i, j], ha="center", va="center", fontsize=13,
+                    color="white" if nilai[i, j] > nilai.max() / 2 else "#191919")
+    ax.set_xticks(range(len(URUTAN)), URUTAN)
+    ax.set_yticks(range(len(URUTAN)), URUTAN)
+    ax.set_xlabel("Label tebakan KNN")
+    ax.set_ylabel("Label asli (validasi pakar)")
+    ax.set_title(f"Confusion matrix (K = {k_terpilih})", fontsize=12)
+    fig.tight_layout()
+    return fig
+
+
+def gambar_asli_vs_tebakan(asli, tebakan):
+    posisi = np.arange(len(URUTAN))
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for geser, (nama, nilai, warna) in zip((-0.2, 0.2), (("Label asli", asli, "#00b894"), ("Tebakan KNN", tebakan, "#f47230"))):
+        batang = ax.bar(posisi + geser, nilai.values, width=0.38, label=nama, color=warna)
+        ax.bar_label(batang, padding=2)
+    ax.set_xticks(posisi, URUTAN)
+    ax.set_ylim(0, max(asli.max(), tebakan.max()) * 1.18)
+    ax.set_ylabel("Jumlah tweet")
+    ax.set_title(f"Label asli vs tebakan KNN ({angka(asli.sum())} tweet data uji)", fontsize=12)
+    ax.legend(frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+# ==========================================================================
+# Baca data
+# ==========================================================================
 try:
-    from wordcloud import WordCloud
-    WORDCLOUD_OK = True
-except Exception:
-    WORDCLOUD_OK = False
+    data, prediksi, evaluasi = baca_data()
+except Exception as e:
+    st.error(f"Gagal membaca data: {e}")
+    st.stop()
+
+data["tweet"] = data["full_text"].map(rapikan_tweet)
+prediksi["tweet"] = prediksi["full_text"].map(rapikan_tweet)
+jumlah_label = data["label"].value_counts().reindex(URUTAN, fill_value=0)
+laporan = evaluasi["classification_report"].set_index(evaluasi["classification_report"].columns[0])
+akurasi = float(laporan.loc["accuracy", "precision"])
+tabel_k = evaluasi["uji_nilai_k"]
+k_terpilih = int(tabel_k.loc[tabel_k["akurasi_rata_rata"].idxmax(), "K"])
+cm = evaluasi["confusion_matrix"].set_index(evaluasi["confusion_matrix"].columns[0])
+akurasi_cv = evaluasi["10_fold_cv"]["akurasi"]
+pembagian = evaluasi["pembagian_data"].set_index("label")
+n_latih, n_uji = int(pembagian.loc["TOTAL", "data latih"]), int(pembagian.loc["TOTAL", "data uji"])
 
 
-# =========================
-# helper kecil (biar anti-error)
-# =========================
-TEXT_CANDIDATES = [
-    "hasil_stemming", "stemming", "stopwords_removed", "case folding",
-    "komentar_cleaning", "text", "full_text", "tweet", "content", "text_joined"
-]
-LABEL_CANDIDATES = ["label_asli", "label", "sentiment_label", "sentimen", "kelas", "target"]
-PRED_CANDIDATES = ["label_tebakan_knn", "prediksi_model","prediksi","prediction","label_prediksi","label_pred","y_pred","pred"]
-
-# warna tetap tiap sentimen (dipakai di diagram pie dan batang)
-WARNA_SENTIMEN = {"positif": "#257de0", "netral": "#8c8c8c", "negatif": "#ec4647"}
-WARNA_URUT = [WARNA_SENTIMEN["positif"], WARNA_SENTIMEN["netral"], WARNA_SENTIMEN["negatif"]]
-
-
-def _safe_read_csv(file_obj_or_path, sep: str | None, encoding: str | None):
-    """
-    baca CSV dengan mode yang lebih tahan error:
-    - bisa dari uploader (BytesIO) atau dari path string
-    - bisa auto-detect delimiter
-    """
-    if isinstance(file_obj_or_path, str):
-        raw = open(file_obj_or_path, "rb").read()
-    else:
-        raw = file_obj_or_path.read()
-
-    if isinstance(raw, bytes):
-        text = None
-        for enc in [encoding, "utf-8", "utf-8-sig", "latin-1"]:
-            if not enc:
-                continue
-            try:
-                text = raw.decode(enc, errors="replace")
-                break
-            except Exception:
-                pass
-        if text is None:
-            text = raw.decode("utf-8", errors="replace")
-    else:
-        text = str(raw)
-
-    sio = StringIO(text)
-
-    if sep is None:
-        sample = text[:5000]
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=[",", ";", "\t", "|"])
-            sep = dialect.delimiter
-        except Exception:
-            sep = ","
-
-    try:
-        df = pd.read_csv(sio, sep=sep)
-        return df, sep
-    except Exception:
-        sio.seek(0)
-        df = pd.read_csv(sio, sep=sep, engine="python", on_bad_lines="skip")
-        return df, sep
-
-
-def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    return df
-
-
-def _pick_col(df: pd.DataFrame, candidates: list[str]):
-    cols = set(df.columns)
-    for c in candidates:
-        if c.lower() in cols:
-            return c.lower()
-    return None
-
-
-def _to_tokens(x):
-    """
-    dukung 3 format umum:
-    1) string biasa
-    2) string list python: "['a','b']"
-    3) string dipisah koma
-    """
-    if pd.isna(x):
-        return []
-
-    if isinstance(x, list):
-        return [str(t).strip() for t in x if str(t).strip()]
-
-    s = str(x).strip()
-    if not s or s.lower() == "nan":
-        return []
-
-    if s.startswith("[") and s.endswith("]"):
-        try:
-            obj = ast.literal_eval(s)
-            if isinstance(obj, list):
-                return [str(t).strip() for t in obj if str(t).strip()]
-        except Exception:
-            pass
-
-    if "," in s:
-        parts = [p.strip() for p in s.split(",")]
-        parts = [p for p in parts if p]
-        if len(parts) >= 2:
-            return parts
-
-    return [p for p in s.split() if p.strip()]
-
-
-def _join_tokens(tokens: list[str]) -> str:
-    return " ".join(tokens).strip()
-
-
-def _standardize_label(x: str) -> str:
-    """
-    output: positif / negatif / netral (kalau bisa)
-    """
-    s = str(x).strip().lower()
-    if s in {"positif", "positive", "pos"}:
-        return "positif"
-    if s in {"negatif", "negative", "neg"}:
-        return "negatif"
-    if s in {"netral", "neutral", "neu"}:
-        return "netral"
-    if s in {"1", "+1"}:
-        return "positif"
-    if s in {"-1"}:
-        return "negatif"
-    if s in {"0"}:
-        return "netral"
-    return s
-
-
-def _top_words(tokens_series: pd.Series, top_n: int = 30):
-    all_tokens = []
-    for toks in tokens_series:
-        if isinstance(toks, list):
-            all_tokens.extend(toks)
-    all_tokens = [t for t in all_tokens if t and len(t) >= 2]
-    cnt = Counter(all_tokens)
-    return cnt.most_common(top_n)
-
-
-def _make_wordcloud(text: str):
-    wc = WordCloud(width=1200, height=700, background_color="white").generate(text)
-    return wc
-
-def _render_tabel_contoh(rows):
-    """
-    rows: list of dict dengan keys: sentimen, komentar, prediksi, ok (bool)
-    """
-    def esc(x):
-        return html.escape(str(x))
-
-    trs = []
-    for r in rows:
-        icon = "✅" if r.get("ok", False) else "❌"
-        icon_html = f'<span style="font-size:18px; color:#1faa59;">{icon}</span>' if r.get("ok", False) \
-            else f'<span style="font-size:18px; color:#d9534f;">{icon}</span>'
-
-        trs.append(
-            "<tr>"
-            f'<td style="padding:10px 12px; border-top:1px solid #dbe7f7;">{esc(r.get("sentimen",""))}</td>'
-            f'<td style="padding:10px 12px; border-top:1px solid #dbe7f7;">{esc(r.get("komentar",""))}</td>'
-            f'<td style="padding:10px 12px; border-top:1px solid #dbe7f7; text-align:center;">{esc(r.get("prediksi",""))} {icon_html}</td>'
-            "</tr>"
-        )
-
-    html_block = f"""
-    <div style="
-        max-width: 900px;
-        background: #f5fbff;
-        border: 1px solid #d7e3f3;
-        border-radius: 18px;
-        padding: 18px 18px 10px 18px;
-        box-shadow: 0 10px 30px rgba(0,0,0,.18);
-        margin-top: 8px;
-    ">
-      <div style="text-align:center; font-size:26px; font-weight:800; color:#0f172a; margin-bottom:12px;">
-        tabel contoh komentar
-      </div>
-      <table style="width:100%; border-collapse:collapse; font-size:15px; color:#0f172a;">
-        <thead>
-          <tr style="background:#ffffff;">
-            <th style="text-align:left; padding:10px 12px; border-bottom:2px solid #bcd3f3;">sentimen</th>
-            <th style="text-align:left; padding:10px 12px; border-bottom:2px solid #bcd3f3;">komentar</th>
-            <th style="text-align:center; padding:10px 12px; border-bottom:2px solid #bcd3f3;">prediksi model</th>
-          </tr>
-        </thead>
-        <tbody>
-          {''.join(trs)}
-        </tbody>
-      </table>
-    </div>
-    """
-    st.markdown(html_block, unsafe_allow_html=True)
-
-
-
-# =========================
-# style (dashboard gelap)
-# =========================
-st.set_page_config(page_title="dashboard sentimen twitter", layout="wide")
-
-st.markdown(
-    """
-<style>
-[data-testid="stAppViewContainer"] {
-    background: radial-gradient(circle at top left, #121826, #0b1220 55%, #070d18 100%);
-}
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #0e1628, #0b1220);
-}
-html, body, [class*="css"]  {
-    color: #e8eefc;
-}
-.kartu {
-    background: rgba(255,255,255,0.06);
-    border: 1px solid rgba(255,255,255,0.10);
-    padding: 14px 16px;
-    border-radius: 14px;
-}
-.kecil {opacity: 0.85; font-size: 0.95rem;}
-</style>
-""",
-    unsafe_allow_html=True
-)
-
-# =========================
-# sidebar
-# =========================
-st.sidebar.markdown("### navigasi")
-page = st.sidebar.radio(
-    "pilih halaman",
-    ["beranda", "statistik sentimen", "keyword berdasarkan sentimen", "penutup"],
-    label_visibility="collapsed"
-)
-
+# ==========================================================================
+# Sidebar navigasi
+# ==========================================================================
+st.sidebar.title("🧭 Navigasi")
+halaman = st.sidebar.radio("Pilih Halaman", ["Deskripsi", "Statistik Sentimen", "Keyword Sentimen", "Penutup"])
 st.sidebar.markdown("---")
-st.sidebar.markdown("### input data")
-uploaded = st.sidebar.file_uploader("upload hasil_prediksi_knn.csv (hasil Tahap 3)", type=["csv"])
-
-sep_choice = st.sidebar.selectbox("delimiter", ["auto", ",", ";", "\\t", "|"], index=0)
-encoding_choice = st.sidebar.selectbox("encoding", ["auto", "utf-8", "utf-8-sig", "latin-1"], index=0)
-
-sep = None if sep_choice == "auto" else ("\t" if sep_choice == "\\t" else sep_choice)
-encoding = None if encoding_choice == "auto" else encoding_choice
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("### tampilan")
-show_rows = st.sidebar.slider("baris preview", 5, 100, 20)
-top_n = st.sidebar.slider("top kata (keyword)", 10, 60, 30)
-contoh_rows = st.sidebar.slider("jumlah contoh komentar", 3, 10, 3)
-
-# =========================
-# load data
-# =========================
-df = None
-used_sep = None
+st.sidebar.caption(f'Data: {angka(len(data))} tweet berkata kunci "indonesia gelap" (28 April–9 Mei 2025), '
+                   "hasil notebook penelitian Bagian II dan III.")
+st.sidebar.caption("Raihan Aryansyah · Teknik Informatika · Universitas Darussalam Gontor")
 
 
-if uploaded is not None:
-    df, used_sep = _safe_read_csv(uploaded, sep=sep, encoding=encoding)
+# ==========================================================================
+# Halaman 1: Deskripsi
+# ==========================================================================
+if halaman == "Deskripsi":
+    st.title('📚 Analisis Sentimen Tweet Protes "Indonesia Gelap" 2025')
+    if FILE_BANNER.exists():
+        st.image(str(FILE_BANNER), width="stretch",
+                 caption='Tweet berkata kunci "indonesia gelap" di X (Twitter), 28 April–9 Mei 2025')
 
-if df is None:
-    st.title("dashboard sentimen tweet indonesia gelap 2025")
-    st.info("upload file hasil_prediksi_knn.csv (hasil Tahap 3) dulu di sidebar sebelah kiri.")
-    st.stop()
+    st.subheader("🔦 Apa Itu Gerakan Indonesia Gelap?")
+    st.write(
+        "Indonesia Gelap adalah gerakan protes yang ramai pada tahun 2025 dan digerakkan oleh mahasiswa serta "
+        "masyarakat sipil. Lewat tagar #IndonesiaGelap, warganet menyuarakan kekecewaan terhadap sejumlah kebijakan "
+        "pemerintah yang dinilai kurang berpihak kepada rakyat dan kurang transparan. Media sosial X (Twitter) menjadi "
+        "salah satu tempat utama percakapan ini, sehingga isi tweet-nya bisa dipakai untuk melihat sentimen masyarakat "
+        "terhadap isu tersebut."
+    )
 
-df = _normalize_columns(df)
+    st.subheader("🧪 Tentang Penelitian Ini")
+    st.markdown(f"""
+- **Judul:** Penerapan Metode K-Nearest Neighbors (KNN) Untuk Klasifikasi Sentimen Tweet Terkait Protes 'Indonesia Gelap' Di Aplikasi X (Twitter)
+- **Data:** {angka(TWEET_AWAL)} tweet berkata kunci "indonesia gelap" periode 28 April–9 Mei 2025 (waktu UTC), diambil dengan tweet-harvest. Setelah dibersihkan menjadi {angka(len(data))} tweet.
+- **Label:** positif, negatif, dan netral, divalidasi oleh pakar Ilmu Komunikasi (Al-Ustadzah Elfa Nuzila Halwa, M.Med.Kom.).
+- **Metode:** preprocessing (cleaning, case folding, tokenizing, stopword removal, stemming), pembobotan TF-IDF, lalu klasifikasi K-Nearest Neighbors (K = {k_terpilih}, jarak cosine) dengan data latih 80% dan data uji 20%.
+- **Evaluasi:** akurasi, precision, recall, F1-score, confusion matrix, dan 10-fold cross-validation di seluruh data.
+""")
+    st.info("Pilih halaman lain di menu Navigasi sebelah kiri untuk melihat statistik sentimen, keyword, dan penutup.")
 
-# auto detect kolom
-text_col = _pick_col(df, TEXT_CANDIDATES)
-label_col = _pick_col(df, LABEL_CANDIDATES)
-pred_col = _pick_col(df, PRED_CANDIDATES)
 
-# fallback kalau csv cuma 2 kolom tanpa header
-if text_col is None and label_col is None and df.shape[1] >= 2:
-    df = df.rename(columns={df.columns[0]: "hasil_stemming", df.columns[1]: "label"})
-    df = _normalize_columns(df)
-    text_col = "hasil_stemming"
-    label_col = "label"
+# ==========================================================================
+# Halaman 2: Statistik Sentimen
+# ==========================================================================
+elif halaman == "Statistik Sentimen":
+    st.title("📊 Statistik Sentimen Masyarakat")
 
-if text_col is None:
-    st.error(f"kolom teks tidak ketemu. kolom yang ada: {list(df.columns)}")
-    st.stop()
+    st.subheader("🔢 Ringkasan Data Sentimen")
+    kotak = st.columns(6)
+    kotak[0].metric("Tweet Awal", angka(TWEET_AWAL))
+    kotak[1].metric("Data Bersih", angka(len(data)))
+    kotak[2].metric("Positif", angka(jumlah_label["positif"]))
+    kotak[3].metric("Negatif", angka(jumlah_label["negatif"]))
+    kotak[4].metric("Netral", angka(jumlah_label["netral"]))
+    kotak[5].metric("Akurasi KNN", persen(akurasi))
+    st.caption(f"{angka(TWEET_AWAL)} tweet awal dikurangi 3 tweet yang labelnya tidak jelas dan 17 tweet dobel, "
+               f"sehingga tersisa {angka(len(data))} data bersih. Label positif, negatif, dan netral berasal dari validasi pakar.")
 
-df[text_col] = df[text_col].astype(str).fillna("").str.strip()
-df = df[df[text_col] != ""].copy().reset_index(drop=True)
+    st.subheader("📈 Diagram Pie Sentimen")
+    kiri, kanan = st.columns(2)
+    with kiri:
+        tampilkan(gambar_pie(jumlah_label))
+        st.caption("Distribusi sentimen masyarakat (label validasi pakar)")
+    with kanan:
+        tampilkan(gambar_evaluasi(laporan))
+        st.caption(f"Evaluasi model KNN per label di data uji ({angka(n_uji)} tweet)")
 
-df["tokens"] = df[text_col].apply(_to_tokens)
-df["text_joined"] = df["tokens"].apply(_join_tokens)
+    st.subheader("🤖 Hasil Model K-Nearest Neighbors")
+    kotak = st.columns(4)
+    kotak[0].metric("Nilai K Terpilih", k_terpilih)
+    kotak[1].metric("Akurasi Data Uji", persen(akurasi))
+    kotak[2].metric("10-Fold CV Seluruh Data", persen(akurasi_cv.mean()))
+    kotak[3].metric("Data Latih : Data Uji", f"{angka(n_latih)} : {angka(n_uji)}")
+    st.caption(f"Akurasi data uji dihitung dari {angka(n_uji)} tweet data uji. Angka 10-fold cross-validation adalah rata-rata "
+               f"akurasi 10 putaran di seluruh {angka(len(data))} tweet dengan K = {k_terpilih}, sebagai pembanding kestabilan model.")
+    kiri, kanan = st.columns(2)
+    with kiri:
+        tampilkan(gambar_nilai_k(tabel_k, k_terpilih))
+        st.caption("Nilai K dipilih dari akurasi rata-rata 10-fold cross-validation di data latih saja (data uji tidak dipakai)")
+    with kanan:
+        tampilkan(gambar_confusion(cm, k_terpilih))
+        st.caption("Angka di diagonal = tebakan benar, di luar diagonal = tebakan salah")
 
-has_label = label_col is not None
-if has_label:
-    df[label_col] = df[label_col].astype(str).fillna("").str.strip()
-    df["label_std"] = df[label_col].apply(_standardize_label)
+    st.subheader("🔄 Label Asli vs Tebakan KNN di Data Uji")
+    asli = prediksi["label_asli"].value_counts().reindex(URUTAN, fill_value=0)
+    tebakan = prediksi["label_tebakan_knn"].value_counts().reindex(URUTAN, fill_value=0)
+    kiri, kanan = st.columns([3, 2])
+    with kiri:
+        tampilkan(gambar_asli_vs_tebakan(asli, tebakan))
+    with kanan:
+        tabel(pd.DataFrame({"Sentimen": URUTAN, "Label asli": asli.values, "Tebakan KNN": tebakan.values}))
+        salah = cm.loc[URUTAN, URUTAN].copy()
+        for label in URUTAN:
+            salah.loc[label, label] = 0
+        dari, ke = salah.stack().idxmax()
+        st.markdown(f"Kesalahan paling banyak: tweet **{dari}** ditebak **{ke}** sebanyak **{salah.loc[dari, ke]}** tweet. "
+                    f"Label netral paling sulit dikenali (F1-score {koma(laporan.loc['netral', 'f1-score'])}).")
+
+    st.subheader("📝 Contoh Hasil Tebakan KNN")
+    benar = prediksi["benar"].str.lower() == "true"
+    contoh = pd.concat([prediksi[benar].head(5), prediksi[~benar].head(5)])
+    tabel(pd.DataFrame({
+        "Tweet": contoh["tweet"],
+        "Label asli": contoh["label_asli"],
+        "Tebakan KNN": contoh["label_tebakan_knn"],
+        "Hasil": np.where(contoh["benar"].str.lower() == "true", "✅ Benar", "❌ Salah"),
+    }))
+    st.caption("Contoh 5 tebakan benar dan 5 tebakan salah dari data uji.")
+
+
+# ==========================================================================
+# Halaman 3: Keyword Sentimen
+# ==========================================================================
+elif halaman == "Keyword Sentimen":
+    st.title("🔑 Keyword Berdasarkan Sentimen")
+    st.markdown(f"""
+Berikut kata yang paling sering muncul di tiap kategori sentimen, dihitung dari {angka(len(data))} tweet berlabel validasi pakar:
+
+- ✅ **Positif**: tweet bernada positif, misalnya optimis, apresiatif, atau berisi ajakan yang baik.
+- ❌ **Negatif**: tweet bernada negatif, misalnya berisi kritik, kekecewaan, atau keluhan.
+- ⚪ **Netral**: tweet yang tidak condong ke positif maupun negatif, misalnya berisi informasi atau pertanyaan.
+
+Label setiap tweet ditentukan lewat validasi pakar Ilmu Komunikasi.
+""")
+    st.caption('Kata "indonesia" dan "gelap" tidak ditampilkan karena merupakan kata kunci pencarian dan muncul di hampir '
+               "semua tweet (sekitar 85%), sehingga tidak membedakan sentimen. Kata yang tampil sudah melalui stemming "
+               "(bentuk kata dasar).")
+
+    frekuensi = hitung_kata(data)
+    for urut, (label, ikon) in enumerate([("positif", "✅"), ("negatif", "❌"), ("netral", "⚪")]):
+        st.subheader(f"{ikon} {label.capitalize()}")
+        teratas = frekuensi[label].most_common(10)
+        if urut % 2 == 0:
+            kol_kata, kol_gambar = st.columns([1, 2])
+        else:
+            kol_gambar, kol_kata = st.columns([2, 1])
+        with kol_kata:
+            st.markdown(f"**Contoh keyword {label}** ({angka(jumlah_label[label])} tweet):")
+            st.markdown("\n".join(f"{i}. {kata} ({angka(n)})" for i, (kata, n) in enumerate(teratas, 1)))
+        with kol_gambar:
+            st.image(gambar_wordcloud(frekuensi[label], label), width="stretch", caption=f"Visualisasi keyword {label}")
+
+    st.subheader("🔍 Cek Kata dalam Tweet dan Sentimennya")
+    kata = st.text_input("Masukkan kata yang ingin dicek (misal: rakyat)").strip()
+    if kata:
+        cocok = data[data["tweet"].str.contains(kata, case=False, regex=False)]
+        if cocok.empty:
+            st.warning(f'Tidak ada tweet yang mengandung kata "{kata}".')
+        else:
+            st.info(f'🔎 Ditemukan {angka(len(cocok))} tweet yang mengandung kata **"{kata}"**.')
+            per_label = cocok["label"].value_counts().reindex(URUTAN, fill_value=0)
+            kotak = st.columns(3)
+            for kolom, label in zip(kotak, URUTAN):
+                kolom.metric(label.capitalize(), angka(per_label[label]))
+            tabel(pd.DataFrame({"Tweet": cocok["tweet"], "Sentimen": cocok["label"]}))
+
+
+# ==========================================================================
+# Halaman 4: Penutup
+# ==========================================================================
 else:
-    df["label_std"] = ""
-
-# prediksi model (kalau kolomnya ada)
-has_pred = pred_col is not None
-if has_pred:
-    df[pred_col] = df[pred_col].astype(str).fillna("").str.strip()
-    df["pred_std"] = df[pred_col].apply(_standardize_label)
-else:
-    df["pred_std"] = ""
-
-if not has_pred:
-    st.error(f"kolom tebakan KNN (label_tebakan_knn) tidak ketemu. upload file hasil_prediksi_knn.csv dari Tahap 3. "
-             f"kolom yang ada: {list(df.columns)}")
-    st.stop()
-
-# teks yang ditampilkan ke pembaca: tweet asli kalau ada (kolom teks olahan tetap dipakai buat keyword)
-disp_col = "full_text" if "full_text" in df.columns else text_col
-
-total = len(df)
-counts = df["pred_std"].value_counts()   # hasil tebakan KNN
-pos = int(counts.get("positif", 0))
-neg = int(counts.get("negatif", 0))
-neu = int(counts.get("netral", 0))
-counts_asli = df["label_std"].value_counts()
-n_benar = int((df["label_std"] == df["pred_std"]).sum()) if has_label else 0
-
-st.caption(
-    f"delimiter: `{used_sep}` | total data uji: {total} | kolom teks: `{text_col}` | kolom label asli: `{label_col if label_col else '-'}` | kolom tebakan KNN: `{pred_col}`"
-)
-
-# =========================
-# beranda
-# =========================
-if page == "beranda":
-    st.title("sentimen tweet indonesia gelap 2025 (hasil tebakan KNN)")
-    st.markdown('<div class="kartu kecil">ringkasan cepat + preview data.</div>', unsafe_allow_html=True)
-    st.write("")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("total data uji", total)
-    c2.metric("positif (tebakan KNN)", pos)
-    c3.metric("netral (tebakan KNN)", neu)
-    c4.metric("negatif (tebakan KNN)", neg)
-    st.caption("yang ditampilkan: hasil tebakan KNN pada data uji (20% data yang tidak dipakai untuk melatih model).")
-    if has_label:
-        st.caption(f"tebakan KNN yang sama dengan label asli: {n_benar} dari {total} ({n_benar / total:.2%})")
-
-    st.subheader("preview data")
-    preview = df[[disp_col, "text_joined", "tokens"] + ([label_col] if has_label else []) + [pred_col]].head(show_rows).copy()
-    preview["tokens"] = preview["tokens"].apply(lambda x: x[:40])
-    st.dataframe(preview, width="stretch")
-
-
-    st.subheader("contoh hasil prediksi model (tabel contoh komentar)")
-
-    rows = []
-    if has_label:
-        sample = df[[disp_col, "label_std", "pred_std"]].head(contoh_rows).copy()
-        for _, r in sample.iterrows():
-            ok = str(r["label_std"]).lower() == str(r["pred_std"]).lower()
-            rows.append({
-                "sentimen": r["label_std"],
-                "komentar": r[disp_col],
-                "prediksi": r["pred_std"],
-                "ok": ok
-            })
-        _render_tabel_contoh(rows)
-    else:
-        st.info("kolom label asli tidak ada, tabel perbandingan dilewati.")
-
-# =========================
-# statistik
-# =========================
-elif page == "statistik sentimen":
-    st.title("statistik sentimen masyarakat (hasil tebakan KNN)")
-
-    a, b, c, d = st.columns(4)
-    a.metric("total data uji", total)
-    b.metric("positif", pos)
-    c.metric("netral", neu)
-    d.metric("negatif", neg)
-    st.caption("yang ditampilkan: hasil tebakan KNN pada data uji (20% data yang tidak dipakai untuk melatih model).")
-
-    left, right = st.columns(2)
-
-    left.subheader("diagram pie")
-    fig1 = plt.figure()
-    plt.pie([pos, neu, neg], labels=["positif", "netral", "negatif"], autopct="%1.1f%%",
-            colors=WARNA_URUT, wedgeprops={"edgecolor": "white", "linewidth": 2})
-    left.pyplot(fig1, width="stretch")
-
-    right.subheader("diagram batang")
-    fig2 = plt.figure()
-    plt.bar(["positif", "netral", "negatif"], [pos, neu, neg], color=WARNA_URUT)
-    right.pyplot(fig2, width="stretch")
-
-    st.subheader("tabel ringkas")
-    ringkas = pd.DataFrame({"label": ["positif", "netral", "negatif"], "jumlah tebakan KNN": [pos, neu, neg]})
-    if has_label:
-        ringkas["jumlah label asli"] = [int(counts_asli.get(k, 0)) for k in ["positif", "netral", "negatif"]]
-        st.caption(f"tebakan KNN yang sama dengan label asli: {n_benar} dari {total} ({n_benar / total:.2%})")
-    st.dataframe(ringkas, width="stretch")
-
-# =========================
-# keyword
-# =========================
-elif page == "keyword berdasarkan sentimen":
-    st.title("keyword berdasarkan sentimen (tebakan KNN)")
-
-    # =========================
-    # positif vs negatif (2 kolom) — sama seperti contoh kamu
-    # =========================
-    left, right = st.columns(2)
-
-    # positif
-    df_pos = df[df["pred_std"] == "positif"]
-    top_pos = _top_words(df_pos["tokens"], top_n=top_n)
-    left.subheader("positif")
-    left.dataframe(pd.DataFrame(top_pos, columns=["kata", "jumlah"]), width="stretch")
-
-    if WORDCLOUD_OK and len(df_pos) > 0:
-        wc_text = " ".join(df_pos["text_joined"].tolist())
-        wc = _make_wordcloud(wc_text)
-        fig = plt.figure()
-        plt.imshow(wc)
-        plt.axis("off")
-        left.pyplot(fig, width="stretch")
-    else:
-        left.caption("wordcloud tidak aktif atau data positif kosong.")
-
-    # negatif
-    df_neg = df[df["pred_std"] == "negatif"]
-    top_neg = _top_words(df_neg["tokens"], top_n=top_n)
-    right.subheader("negatif")
-    right.dataframe(pd.DataFrame(top_neg, columns=["kata", "jumlah"]), width="stretch")
-
-    if WORDCLOUD_OK and len(df_neg) > 0:
-        wc_text = " ".join(df_neg["text_joined"].tolist())
-        wc = _make_wordcloud(wc_text)
-        fig = plt.figure()
-        plt.imshow(wc)
-        plt.axis("off")
-        right.pyplot(fig, width="stretch")
-    else:
-        right.caption("wordcloud tidak aktif atau data negatif kosong.")
-
+    st.title("📜 Penutup")
+    st.markdown("---")
+    st.markdown("> ✨ *Suara publik di media sosial layak dibaca dengan jujur dan didengar dengan adil.*")
     st.markdown("---")
 
-    # =========================
-    # wordcloud netral (tambahan) — buat bahan presentasi
-    # =========================
-    st.subheader("wordcloud netral")
+    st.subheader("📌 Ringkasan Hasil")
+    total = jumlah_label.sum()
+    st.markdown(f"""
+1. Dari {angka(total)} tweet bersih, sentimen positif berjumlah {angka(jumlah_label['positif'])} ({persen(jumlah_label['positif'] / total, 1)}), negatif {angka(jumlah_label['negatif'])} ({persen(jumlah_label['negatif'] / total, 1)}), dan netral {angka(jumlah_label['netral'])} ({persen(jumlah_label['netral'] / total, 1)}).
+2. Model K-Nearest Neighbors dengan K = {k_terpilih} dan jarak cosine mencapai akurasi {persen(akurasi)} di data uji, dengan rata-rata akurasi {persen(akurasi_cv.mean())} pada 10-fold cross-validation di seluruh data.
+3. Label positif paling mudah dikenali (F1-score {koma(laporan.loc['positif', 'f1-score'])}), sedangkan label netral paling sulit dikenali (F1-score {koma(laporan.loc['netral', 'f1-score'])}).
+""")
 
-    df_neu = df[df["pred_std"] == "netral"]
-    top_neu = _top_words(df_neu["tokens"], top_n=top_n)
+    st.subheader("🙏 Ucapan Terima Kasih")
+    st.markdown("""
+✨ Dengan penuh rasa syukur, penulis menyampaikan terima kasih yang sebesar-besarnya kepada:
 
-    n_left, n_right = st.columns([2, 1])
+✨ Al-Ustadz Dihin Muriyatmoko, S.ST., M.T., selaku Ketua Program Studi Teknik Informatika Universitas Darussalam Gontor.
 
-    # wordcloud netral (besar)
-    if WORDCLOUD_OK and len(df_neu) > 0:
-        wc_text = " ".join(df_neu["text_joined"].tolist())
-        wc = _make_wordcloud(wc_text)
-        fig = plt.figure()
-        plt.imshow(wc)
-        plt.axis("off")
-        n_left.pyplot(fig, width="stretch")
-    else:
-        n_left.caption("wordcloud tidak aktif atau data netral kosong.")
+✨ Al-Ustadz Faisal Reza Pradhana, S.Kom., M.Kom., selaku dosen pembimbing skripsi.
 
-    # top keyword + ringkasan singkat (biar mirip slide)
-    n_right.markdown('<div class="kartu kecil">ringkasan netral (otomatis)</div>', unsafe_allow_html=True)
-    n_right.write("")
-    n_right.metric("jumlah data netral", len(df_neu))
+✨ Al-Ustadz Aziz Musthafa, S.Kom., M.T., selaku dosen pembimbing skripsi.
 
-    n_right.write("top keyword netral:")
-    n_right.dataframe(pd.DataFrame(top_neu[:15], columns=["kata", "jumlah"]), width="stretch")
+✨ Al-Ustadz Miftahuddin Fahmi, S.Kom., M.Kom., selaku dosen konsultasi bidang data sains.
 
-    if len(top_neu) > 0:
-        kata_dominan = ", ".join([k for k, _ in top_neu[:5]])
-        n_right.write("dominasi kata:")
-        n_right.write(kata_dominan)
+✨ Al-Ustadzah Elfa Nuzila Halwa, M.Med.Kom., selaku dosen Program Studi Ilmu Komunikasi yang telah memvalidasi label sentimen data penelitian ini.
 
+✨ Ibu, Bapak, dan keluarga atas doa dan dukungan yang tidak pernah putus.
 
-# =========================
-# penutup
-# =========================
-else:
-    st.title("penutup")
-    st.markdown('<div class="kartu kecil">ringkasan hasil + tombol download data.</div>', unsafe_allow_html=True)
-
-    st.subheader("ringkasan hasil")
-    poin = [
-        f"1) jumlah data uji: {total} tweet",
-        f"2) tebakan KNN: positif {pos} ({pos / total:.1%}), netral {neu} ({neu / total:.1%}), negatif {neg} ({neg / total:.1%})",
-    ]
-    if has_label:
-        poin.append(f"3) tebakan KNN yang sama dengan label asli: {n_benar} dari {total} ({n_benar / total:.2%})")
-    st.write("\n".join(poin))
-
-    out = df.copy()
-    out["tokens"] = out["tokens"].apply(lambda x: ", ".join(x) if isinstance(x, list) else str(x))
-    csv_bytes = out.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "download csv (dashboard_output.csv)",
-        data=csv_bytes,
-        file_name="dashboard_output.csv",
-        mime="text/csv"
-    )
+Semoga segala kebaikan dan ilmu yang telah diberikan menjadi amal jariyah dan mendapat balasan terbaik dari Allah SWT. Semoga karya ini bermanfaat bagi masyarakat luas.
+""")
+    st.caption("Raihan Aryansyah · NIM 432022611055 · Program Studi Teknik Informatika · Universitas Darussalam Gontor")
